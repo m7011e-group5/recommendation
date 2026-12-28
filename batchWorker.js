@@ -1,0 +1,186 @@
+const connectRabbitMQ = require("./rabbitmq.js");
+const calculateCompatibility = require("./matchingAlgorithm.js");
+const pool = require("./db.js");
+
+// Store incoming RabbitMQ messages
+const preferenceBatch = [];
+const groupBatch = [];
+
+let processing = false;
+
+async function startBatchWorker() {
+
+    const channel = await connectRabbitMQ();
+
+    // Limit unacknowledged messages per consumer
+    await channel.prefetch(100);
+
+    // Receive student / group criteria updates
+    await channel.consume("preference_updates", (msg) => {
+        if (msg) {
+            preferenceBatch.push(msg);
+        }
+    }, { noAck: false });
+
+    await channel.consume("group_updates", (msg) => {
+        if (msg) {
+            groupBatch.push(msg);
+        }
+    }, { noAck: false });
+
+    // Process batches every 30 seconds
+    setInterval(async () => {
+
+        if (processing) return;
+
+        if (preferenceBatch.length === 0 &&
+            groupBatch.length === 0) return;
+
+        processing = true;
+
+        const users = preferenceBatch.splice(0);
+        const groups = groupBatch.splice(0);
+
+        try {
+
+            // Remove duplicate student updates
+            const uniqueUsers = new Map();
+
+            for (const msg of users) {
+                const data = JSON.parse(msg.content.toString());
+
+                uniqueUsers.set(
+                    `${data.user_id}:${data.course_id}`,
+                    data
+                );
+            }
+
+            // Remove duplicate group updates
+            const uniqueGroups = new Map();
+
+            for (const msg of groups) {
+                const data = JSON.parse(msg.content.toString());
+
+                uniqueGroups.set(data.group_id, data);
+            }
+
+            // Process student preference updates
+            for (const user of uniqueUsers.values()) {
+                await matchUser(user.user_id, user.course_id);
+            }
+
+            // Process group criteria updates
+            for (const group of uniqueGroups.values()) {
+                await matchGroup(group.group_id);
+            }
+
+            // Confirm successful processing
+            for (const msg of [...users, ...groups]) {
+                channel.ack(msg);
+            }
+
+            console.log("Batch successfully processed");
+
+        } catch (error) {
+
+            console.error("Batch failed:", error);
+
+            // Return failed messages to RabbitMQ
+            for (const msg of [...users, ...groups]) {
+                channel.nack(msg, false, true);
+            }
+
+        } finally {
+
+            processing = false;
+
+        }
+
+    }, 30000);
+
+    console.log("Batch worker started");
+}
+
+
+// Fetch data from another microservice
+async function fetchData(url) {
+
+    const response = await fetch(url);
+
+    if (!response.ok) {
+        throw new Error(`Request failed: ${response.status}`);
+    }
+
+    return response.json();
+}
+
+
+// Match one student against groups
+async function matchUser(userId, courseId) {
+
+    const student = await fetchData(
+        `${process.env.PROFILE_URL}/students/${userId}/preferences?course_id=${courseId}`
+    );
+
+    const groups = await fetchData(
+        `${process.env.GROUP_URL}/groups?course_id=${courseId}`
+    );
+
+    for (const group of groups) {
+
+        const score = calculateCompatibility(student, group);
+
+        if (score !== null) {
+            await saveRecommendation(
+                group.group_id,
+                userId,
+                score
+            );
+        }
+    }
+}
+
+
+// Match one group against students
+async function matchGroup(groupId) {
+
+    const group = await fetchData(
+        `${process.env.GROUP_URL}/groups/${groupId}`
+    );
+
+    const students = await fetchData(
+        `${process.env.PROFILE_URL}/students?course_id=${group.course_id}`
+    );
+
+    for (const student of students) {
+
+        const score = calculateCompatibility(student, group);
+
+        if (score !== null) {
+            await saveRecommendation(
+                groupId,
+                student.user_id,
+                score
+            );
+        }
+    }
+}
+
+
+// Save or update recommendation
+async function saveRecommendation(groupId, userId, score) {
+
+    await pool.query(`
+        INSERT INTO recommendation
+            (group_id, user_id, compatibility_score)
+        VALUES ($1, $2, $3)
+
+        ON CONFLICT (group_id, user_id)
+        DO UPDATE SET
+            compatibility_score = EXCLUDED.compatibility_score,
+            calculated_at = CURRENT_TIMESTAMP
+    `, [groupId, userId, score]);
+}
+
+
+module.exports = startBatchWorker;
