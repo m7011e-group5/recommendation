@@ -119,6 +119,11 @@ async function fetchData(url) {
         }
     });
 
+    //Handle deleted groups 404
+    if (response.status === 404) {
+        return null;
+    }
+
     if (!response.ok) {
         throw new Error(`Failed to fetch ${url}: ${response.status}`);
     }
@@ -133,20 +138,26 @@ async function matchUser(userId, courseId) {
     const student = await fetchData(
         `${process.env.PROFILE_URL}/internal/students/${userId}/preferences?course_id=${courseId}`
     );
-
+    if (student === null) {
+        return;
+    }
     const groups = await fetchData(
         `${process.env.GROUP_URL}/internal/groups/course/${courseId}`
     );
-
+    if (groups === null) {
+        throw new Error("Course groups endpoint not found");
+    }
     for (const group of groups) {
 
-        // Skip groups where the student is already a member
-        if (group.members.includes(userId)) {
-            continue;
-        }
+        if (
+            group.members.includes(userId) ||
+            group.member_count >= group.max_members
+        ) {
+            await pool.query(`
+                DELETE FROM recommendation
+                WHERE group_id = $1 AND user_id = $2
+            `, [group.group_id, userId]);
 
-        // Skip groups that are full
-        if (group.member_count >= group.max_members) {
             continue;
         }
 
@@ -170,19 +181,27 @@ async function matchGroup(groupId) {
         `${process.env.GROUP_URL}/internal/groups/${groupId}`
     );
 
-    // Skip if the group is full
-    if (group.member_count >= group.max_members) {
+    if (group === null || group.member_count >= group.max_members) {
+        await deleteRecommendations(groupId);
         return;
     }
 
     const students = await fetchData(
         `${process.env.PROFILE_URL}/internal/students/course/${group.course_id}`
     );
-
+    if (students === null) {
+        throw new Error("Course students endpoint not found");
+    }
     for (const student of students) {
 
         // Skip students who are already members
         if (group.members.includes(student.user_id)) {
+
+            await pool.query(`
+                DELETE FROM recommendation
+                WHERE group_id = $1 AND user_id = $2
+            `, [groupId, student.user_id]);
+
             continue;
         }
 
