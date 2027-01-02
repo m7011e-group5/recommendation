@@ -1,32 +1,23 @@
 const amqp = require("amqplib");
 
-const connection = await amqp.connect(process.env.RABBITMQ_URL);
-const channel = await connection.createChannel();
+let connection;
+let channel;
 
-await channel.assertExchange(
-    "matching.events",
-    "topic",
-    { durable: true }
-);
+const QUEUE = "recommendation_updates";
 
-await channel.assertQueue(
-    "preference_updates",
-    { durable: true }
-);
+async function connectRabbitMQ() {
 
-await channel.assertQueue(
-    "group_updates",
-    { durable: true }
-);
+    connection = await amqp.connect(process.env.RABBITMQ_URL);
 
-await channel.bindQueue(
-    "preference_updates",
-    "matching.events",
-    "preferences.updated"
-);
+    channel = await connection.createChannel();
 
-await channel.bindQueue(
-    "group_updates",
-    "matching.events",
-    "group.updated"
-);
+    await channel.assertQueue(QUEUE, {
+        durable: true
+    });
+
+    console.log("recommendation-service Connected to rabbitmq");
+
+    return channel;
+}
+
+module.exports = connectRabbitMQ;

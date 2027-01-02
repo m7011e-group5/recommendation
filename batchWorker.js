@@ -1,10 +1,9 @@
 const connectRabbitMQ = require("./rabbitmq.js");
 const calculateCompatibility = require("./matchingAlgorithm.js");
 const pool = require("./db.js");
-
+const getServiceToken = require("./serviceToken.js");
 // Store incoming RabbitMQ messages
-const preferenceBatch = [];
-const groupBatch = [];
+const eventBatch = [];
 
 let processing = false;
 
@@ -15,78 +14,76 @@ async function startBatchWorker() {
     // Limit unacknowledged messages per consumer
     await channel.prefetch(100);
 
-    // Receive student / group criteria updates
-    await channel.consume("preference_updates", (msg) => {
+
+    await channel.consume("recommendation_updates", (msg) => {
         if (msg) {
-            preferenceBatch.push(msg);
+            eventBatch.push(msg);
         }
     }, { noAck: false });
 
-    await channel.consume("group_updates", (msg) => {
-        if (msg) {
-            groupBatch.push(msg);
-        }
-    }, { noAck: false });
 
     // Process batches every 30 seconds
     setInterval(async () => {
 
         if (processing) return;
 
-        if (preferenceBatch.length === 0 &&
-            groupBatch.length === 0) return;
+        if (eventBatch.length === 0) return;    
 
         processing = true;
 
-        const users = preferenceBatch.splice(0);
-        const groups = groupBatch.splice(0);
-
+        const events = eventBatch.splice(0);
         try {
 
-            // Remove duplicate student updates
             const uniqueUsers = new Map();
-
-            for (const msg of users) {
-                const data = JSON.parse(msg.content.toString());
-
-                uniqueUsers.set(
-                    `${data.user_id}:${data.course_id}`,
-                    data
-                );
-            }
-
-            // Remove duplicate group updates
             const uniqueGroups = new Map();
 
-            for (const msg of groups) {
+            for (const msg of events) {
+
                 const data = JSON.parse(msg.content.toString());
 
-                uniqueGroups.set(data.group_id, data);
-            }
+                switch (data.type) {
 
+                    case "preferences_updated":
+                        uniqueUsers.set(
+                            `${data.user_id}:${data.course_id}`,
+                            data
+                        );
+                        break;
+
+                    case "group_created":
+                    case "group_deleted":
+                    case "member_joined":
+                    case "member_left":
+                        uniqueGroups.set(data.group_id, data);
+                        break;
+                }
+            }
             // Process student preference updates
             for (const user of uniqueUsers.values()) {
                 await matchUser(user.user_id, user.course_id);
             }
-
-            // Process group criteria updates
+            
+            // Process group updates
             for (const group of uniqueGroups.values()) {
-                await matchGroup(group.group_id);
-            }
 
+                if (group.type === "group_deleted") {
+                    await deleteRecommendations(group.group_id);
+                } else {
+                    await matchGroup(group.group_id);
+                }
+            }
             // Confirm successful processing
-            for (const msg of [...users, ...groups]) {
+            for (const msg of events) {
                 channel.ack(msg);
             }
 
             console.log("Batch successfully processed");
-
-        } catch (error) {
+        }catch (error) {
 
             console.error("Batch failed:", error);
 
             // Return failed messages to RabbitMQ
-            for (const msg of [...users, ...groups]) {
+            for (const msg of events) {
                 channel.nack(msg, false, true);
             }
 
@@ -99,6 +96,15 @@ async function startBatchWorker() {
     }, 30000);
 
     console.log("Batch worker started");
+}
+// Delete recommendations for a deleted group
+async function deleteRecommendations(groupId) {
+
+    await pool.query(`
+        DELETE FROM recommendation
+        WHERE group_id = $1
+    `, [groupId]);
+
 }
 
 
@@ -137,7 +143,7 @@ async function matchUser(userId, courseId) {
                 score
             );
         }
-    }
+    }   
 }
 
 
