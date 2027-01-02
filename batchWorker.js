@@ -111,10 +111,16 @@ async function deleteRecommendations(groupId) {
 // Fetch data from another microservice
 async function fetchData(url) {
 
-    const response = await fetch(url);
+    const token = await getServiceToken();
+
+    const response = await fetch(url, {
+        headers: {
+            Authorization: `Bearer ${token}`
+        }
+    });
 
     if (!response.ok) {
-        throw new Error(`Request failed: ${response.status}`);
+        throw new Error(`Failed to fetch ${url}: ${response.status}`);
     }
 
     return response.json();
@@ -125,14 +131,24 @@ async function fetchData(url) {
 async function matchUser(userId, courseId) {
 
     const student = await fetchData(
-        `${process.env.PROFILE_URL}/students/${userId}/preferences?course_id=${courseId}`
+        `${process.env.PROFILE_URL}/internal/students/${userId}/preferences?course_id=${courseId}`
     );
 
     const groups = await fetchData(
-        `${process.env.GROUP_URL}/groups?course_id=${courseId}`
+        `${process.env.GROUP_URL}/internal/groups/course/${courseId}`
     );
 
     for (const group of groups) {
+
+        // Skip groups where the student is already a member
+        if (group.members.includes(userId)) {
+            continue;
+        }
+
+        // Skip groups that are full
+        if (group.member_count >= group.max_members) {
+            continue;
+        }
 
         const score = calculateCompatibility(student, group);
 
@@ -143,7 +159,7 @@ async function matchUser(userId, courseId) {
                 score
             );
         }
-    }   
+    }
 }
 
 
@@ -151,14 +167,24 @@ async function matchUser(userId, courseId) {
 async function matchGroup(groupId) {
 
     const group = await fetchData(
-        `${process.env.GROUP_URL}/groups/${groupId}`
+        `${process.env.GROUP_URL}/internal/groups/${groupId}`
     );
 
+    // Skip if the group is full
+    if (group.member_count >= group.max_members) {
+        return;
+    }
+
     const students = await fetchData(
-        `${process.env.PROFILE_URL}/students?course_id=${group.course_id}`
+        `${process.env.PROFILE_URL}/internal/students/course/${group.course_id}`
     );
 
     for (const student of students) {
+
+        // Skip students who are already members
+        if (group.members.includes(student.user_id)) {
+            continue;
+        }
 
         const score = calculateCompatibility(student, group);
 
@@ -171,7 +197,6 @@ async function matchGroup(groupId) {
         }
     }
 }
-
 
 // Save or update recommendation
 async function saveRecommendation(groupId, userId, score) {
